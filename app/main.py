@@ -210,6 +210,7 @@ def read_properties(meta):
 
 _FTB_MODPACK_PATH=re.compile(r"/modpacks/([1-9][0-9]{0,9})(?:-[a-z0-9-]+)?/?")
 _FTB_VERSIONS={8,17,21,25}
+_CURSEFORGE_VERSIONS={8,17,21,25}
 
 
 def parse_ftb_url(value):
@@ -284,6 +285,28 @@ def pack_source_pending(c,meta):
     return False
 
 
+def ensure_java_image(meta):
+    """Preflight the requested image *before* stopping any other game.
+
+    Docker's create() does not pull missing images. Make newly installed packs
+    genuinely self-service without requiring the operator to run docker pull.
+    """
+    tag=f"itzg/minecraft-server:java{meta.get('java_version',21)}"
+    try:
+        client.images.get(tag)
+    except docker.errors.ImageNotFound:
+        try:
+            client.images.pull(tag)
+        except docker.errors.DockerException as exc:
+            raise HTTPException(409,
+                f"Cannot download the required Docker image {tag}: {exc}. "
+                "The previous Minecraft server was not stopped.") from exc
+    except docker.errors.DockerException as exc:
+        raise HTTPException(409,
+            f"Cannot check the required Docker image {tag}: {exc}. "
+            "The previous Minecraft server was not stopped.") from exc
+
+
 def get_or_create_container(meta):
     sid=meta["id"]
     c=container_for(sid)
@@ -304,11 +327,19 @@ def get_or_create_container(meta):
             (minecraft_env(c).get("MCD_MOD_REVISION") not in
                 (mod_compat.runtime_signature(meta), None if not mod_compat.runtime_changes(meta) else "")))
         source_mismatch=pack_source_pending(c,meta)
+        # Live RCON edits and offline recovery both change the persisted player
+        # lists. Docker env is immutable, so recreate on the next deliberate
+        # start whenever its initial whitelist no longer matches the files.
+        saved_allowed,_=player_lists(meta)
+        env=minecraft_env(c)
+        whitelist_mismatch=(env.get("WHITELIST","")!=",".join(saved_allowed)
+                            or env.get("ENABLE_WHITELIST","").upper()!="TRUE"
+                            or env.get("ENFORCE_WHITELIST","").upper()!="TRUE")
         container_image=c.attrs.get("Config",{}).get("Image")
         java_mismatch=bool(container_image and container_image!=f"itzg/minecraft-server:java{meta.get('java_version',21)}")
         if (ports!={str(GAME_PORT)} or incompatible_security or not player_controls_ready(c)
                 or ram_mismatch or settings_pending(c,meta) or mod_mismatch
-                or source_mismatch or java_mismatch):
+                or source_mismatch or java_mismatch or whitelist_mismatch):
             # Recreate on changed port, incompatible options, or changed RAM/heap.
             # /data is a bind mount. Removing the game container does not delete game files.
             c.update(restart_policy={"Name":"no"})
@@ -323,16 +354,11 @@ def get_or_create_container(meta):
     env={"EULA":"TRUE","MEMORY":f'{meta["ram_gb"]}G',"ONLINE_MODE":"TRUE",
          "ENABLE_RCON":"TRUE","RCON_PASSWORD":secrets.token_urlsafe(32),
          "EXISTING_WHITELIST_FILE":"SKIP","EXISTING_OPS_FILE":"SKIP"}
-    allowed=meta.get("whitelist",[])
-    if allowed:
-        # A public game port must only admit the names entered at installation.
-        env.update({"ENABLE_WHITELIST":"TRUE","ENFORCE_WHITELIST":"TRUE",
-                    "WHITELIST":",".join(allowed)})
-    else:
-        # Backward compatibility for profiles created before player entry existed.
-        # Unrestricted game joining is clearly indicated in the dashboard.
-        env["ENABLE_WHITELIST"]="FALSE"
-    ops=meta.get("ops",[])
+    allowed,ops=player_lists(meta)
+    # Keep whitelist enforcement enabled even when the last user is removed.
+    # An empty allowlist must not turn a previously private server public.
+    env.update({"ENABLE_WHITELIST":"TRUE","ENFORCE_WHITELIST":"TRUE",
+                "WHITELIST":",".join(allowed)})
     if ops: env["OPS"]=",".join(ops)
     if meta["mode"]=="ftb":
         # FTBA fetches official FTB installers and installs the mod loader;
@@ -384,6 +410,7 @@ def activate(sid):
     with deployment_lock():
         meta=meta_for(sid)
         check_launch(meta)  # Reject invalid packs BEFORE stopping an active game.
+        ensure_java_image(meta)  # Fetch missing image without disrupting the running server.
         old_running=[(other_id,c) for other_id,c in all_managed()
                      if other_id!=sid and c.status=="running"]
         try:
@@ -444,6 +471,7 @@ def restart_active(sid):
         meta=meta_for(sid)
         c=container_for(sid)
         if not c: raise HTTPException(409,"Server has not been started yet")
+        ensure_java_image(meta)
         try:
             # A normal Docker restart cannot change environment variables.
             # Recreate only when saved settings or RAM differ from the container.
@@ -526,6 +554,9 @@ def state(meta):
                     (mod_compat.runtime_signature(meta),
                      None if not mod_compat.runtime_changes(meta) else ""))),
             "java_version":meta.get("java_version",21),
+            "java_change_pending":bool(c and
+                c.attrs.get("Config",{}).get("Image") and
+                c.attrs["Config"]["Image"]!=f"itzg/minecraft-server:java{meta.get('java_version',21)}"),
             "ftb_modpack_id":meta.get("ftb_modpack_id"),
             "ftb_version_id":meta.get("ftb_version_id"),
             "address":f"{HOST}:{GAME_PORT}"}
@@ -539,7 +570,7 @@ def list_servers(authorization:str|None=Header(None)):
     return [state(json.loads((p/"meta.json").read_text())) for p in ROOT.iterdir() if (p/"meta.json").is_file()]
 
 @app.post("/api/servers")
-async def create_server(name:str=Form(...),ram_gb:int=Form(6),players:str=Form(...),cf_url:str=Form(""),ftb_url:str=Form(""),ftb_version_id:str=Form(""),ftb_java_version:int=Form(25),pack:UploadFile|None=File(None),world:UploadFile|None=File(None),authorization:str|None=Header(None)):
+async def create_server(name:str=Form(...),ram_gb:int=Form(6),players:str=Form(...),cf_url:str=Form(""),cf_java_version:int=Form(21),ftb_url:str=Form(""),ftb_version_id:str=Form(""),ftb_java_version:int=Form(25),pack:UploadFile|None=File(None),world:UploadFile|None=File(None),authorization:str|None=Header(None)):
     auth(authorization)
     if not re.fullmatch("[A-Za-z0-9][A-Za-z0-9 _-]{0,39}",name): raise HTTPException(400,"Invalid server name")
     if not 2<=ram_gb<=MAX_RAM: raise HTTPException(400,"Invalid RAM allocation")
@@ -561,6 +592,8 @@ async def create_server(name:str=Form(...),ram_gb:int=Form(6),players:str=Form(.
         raise HTTPException(400,"Enter 1-50 valid Minecraft Java usernames (3-16 letters, numbers, underscores)")
     whitelist=list(dict.fromkeys(whitelist))
     if cf_url:
+        if cf_java_version not in _CURSEFORGE_VERSIONS:
+            raise HTTPException(400,"CurseForge Java version must be 8, 17, 21, or 25 (ATM11 needs Java 25)")
         url=urlparse(cf_url)
         if url.scheme!="https" or url.hostname not in ("curseforge.com","www.curseforge.com") or not url.path.startswith("/minecraft/modpacks/"):
             raise HTTPException(400,"Invalid CurseForge URL")
@@ -602,6 +635,8 @@ async def create_server(name:str=Form(...),ram_gb:int=Form(6),players:str=Form(.
             meta.update({"ftb_url":ftb_url,"ftb_modpack_id":ftb_pack_id,
                          "ftb_version_id":int(ftb_version_id),
                          "java_version":ftb_java_version})
+        if cf_url:
+            meta["java_version"]=cf_java_version
         if pack: meta.update(detected)
         (root/"meta.json").write_text(json.dumps(meta))
         return state(meta)
@@ -874,6 +909,27 @@ def delete_server(sid:str,confirmation:DeleteServerConfirmation,
         return {"deleted":True,"id":sid,"name":meta["name"]}
 
 
+class JavaChange(BaseModel):
+    java_version:Literal[8,17,21,25]
+
+
+@app.patch("/api/servers/{sid}/java")
+def update_java_runtime(sid:str,change:JavaChange,
+                        authorization:str|None=Header(None)):
+    auth(authorization)
+    with deployment_lock():
+        meta=meta_for(sid)
+        if meta.get("mode") not in ("curseforge","ftb"):
+            raise HTTPException(409,"Java runtime editing is supported on CurseForge URL and FTB profiles")
+        if meta.get("java_version",21)==change.java_version:
+            return state(meta)
+        # Store a desired runtime only; never interrupt players on Save.
+        # The new image is fetched before the next actual activation/restart.
+        meta["java_version"]=change.java_version
+        write_meta(meta)
+        return state(meta)
+
+
 class RamChange(BaseModel):
     ram_gb:int=Field(ge=2)
     restart_running:bool=False
@@ -1021,6 +1077,44 @@ _SUCCESS={
     "deop":("made ","no longer a server operator"),
 }
 
+
+def remove_stopped_player(meta,action,name,current):
+    """Recover a stopped profile without RCON; never edit a running world.
+
+    Modify the actual JSON allowlist in addition to metadata, otherwise the
+    old file can remain authoritative and the invalid player reappears.
+    """
+    destination="ops" if action=="deop" else "whitelist"
+    filename="ops.json" if action=="deop" else "whitelist.json"
+    path=path_for(meta["id"])/"minecraft"/filename
+    if path.is_symlink():
+        raise HTTPException(409,"Refusing to edit a symlinked Minecraft player file")
+    if path.exists():
+        try:
+            raw=json.loads(path.read_text())
+        except (OSError,ValueError) as exc:
+            raise HTTPException(409,"Cannot safely update "+filename+": "+str(exc)) from exc
+        if not isinstance(raw,list) or any(not isinstance(item,dict) for item in raw):
+            raise HTTPException(409,"Cannot safely update "+filename+": unexpected JSON format")
+        new_entries=[item for item in raw if not
+                     (isinstance(item.get("name"),str) and item["name"].casefold()==name.casefold())]
+        staged=path.with_name("."+uuid.uuid4().hex+".tmp")
+        try:
+            staged.write_text(json.dumps(new_entries))
+            staged.replace(path)
+        except OSError as exc:
+            raise HTTPException(409,"Failed to save "+filename+": "+str(exc)) from exc
+        finally:
+            staged.unlink(missing_ok=True)
+    meta[destination]=[item for item in current if item.casefold()!=name.casefold()]
+    try:
+        write_meta(meta)
+    except OSError as exc:
+        raise HTTPException(409,
+            "Minecraft player file was updated, but portal metadata could not be saved. "
+            "Inspect the player list before restarting.") from exc
+
+
 @app.post("/api/servers/{sid}/players")
 def manage_player(sid:str,command:PlayerCommand,authorization:str|None=Header(None)):
     auth(authorization)
@@ -1029,16 +1123,18 @@ def manage_player(sid:str,command:PlayerCommand,authorization:str|None=Header(No
         raise HTTPException(400,"Enter a valid Minecraft Java username (3-16 letters, numbers, underscores)")
     with deployment_lock():
         meta=meta_for(sid)
-        if active_id()!=sid:
-            raise HTTPException(409,"Select this server as active before changing players")
         c=container_for(sid)
-        if not c:
-            raise HTTPException(409,"Start the selected server before changing players")
-        c.reload()
-        if c.status!="running":
-            raise HTTPException(409,"Minecraft is not running; start the server before changing players")
-        if not player_controls_ready(c):
-            raise HTTPException(409,"Enable Players first; this requires a one-time server restart")
+        if c: c.reload()
+        # For a failed bootstrap or missing container, allow *removal* offline.
+        # Never create new entries or modify world files while Minecraft runs.
+        stopped=not c or c.status in ("exited","created")
+        if not stopped:
+            if active_id()!=sid:
+                raise HTTPException(409,"Select this server as active before changing players")
+            if c.status!="running":
+                raise HTTPException(409,"Stop the Minecraft container before offline player recovery")
+            if not player_controls_ready(c):
+                raise HTTPException(409,"Enable Players first; this requires a one-time server restart")
 
         allowed,ops=player_lists(meta)
         action=command.action
@@ -1051,6 +1147,11 @@ def manage_player(sid:str,command:PlayerCommand,authorization:str|None=Header(No
         present=name.casefold() in {n.casefold() for n in current}
         add=action in ("op","whitelist_add")
         if present==add:
+            return state(meta)
+        if stopped:
+            if add:
+                raise HTTPException(409,"Start Minecraft before adding players or granting OP")
+            remove_stopped_player(meta,action,name,current)
             return state(meta)
 
         args={

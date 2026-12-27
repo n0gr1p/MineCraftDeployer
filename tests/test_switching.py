@@ -96,15 +96,40 @@ class FakeContainers:
         port=kwargs["ports"]["25565/tcp"]
         c=FakeContainer(self,sid,port,fail_start=sid in self.fail_for)
         c.attrs["Config"]["Env"]=[key+"="+str(val) for key,val in kwargs["environment"].items()]
+        c.attrs["Config"]["Image"]=image
         c.attrs["HostConfig"]["Memory"]=int(kwargs["mem_limit"][:-1])*1024**3
         self.items[sid]=c
         self.creations.append(kwargs)
         return c
 
 
+class FakeImageStore:
+    def __init__(self,containers):
+        self.containers=containers
+        self.present={f"itzg/minecraft-server:java{n}" for n in (8,17,21,25)}
+        self.pulls=[]
+        self.fail_pull=False
+
+    def get(self,tag):
+        if tag not in self.present:
+            raise docker.errors.ImageNotFound("No such image: "+tag)
+        return SimpleNamespace(tags=[tag])
+
+    def pull(self,tag):
+        if self.fail_pull:
+            raise docker.errors.APIError("Registry download failed")
+        # Record which previously selected Minecraft servers were still alive
+        # while the missing runtime image was being downloaded.
+        running=[sid for sid,c in self.containers.items.items() if c.status=="running"]
+        self.pulls.append((tag,running))
+        self.present.add(tag)
+        return SimpleNamespace(tags=[tag])
+
+
 class FakeClient:
     def __init__(self):
         self.containers=FakeContainers()
+        self.images=FakeImageStore(self.containers)
 
 
 @pytest.fixture
@@ -1780,3 +1805,250 @@ def test_pack_update_requires_auth_and_supported_mode(environment):
             headers={"Authorization":"Bearer "+portal.TOKEN},data={"ftb_version_id":"12345"})
         assert unsupported.status_code==409
 
+
+
+def test_atm11_curseforge_url_uses_selected_java25_and_preserves_profile(environment):
+    with TestClient(portal.app) as http:
+        auth={"Authorization":"Bearer "+portal.TOKEN}
+        create=http.post("/api/servers",headers=auth,data={
+            "name":"All the Mods 11","ram_gb":"8","players":"TestPlayer",
+            "cf_url":"https://www.curseforge.com/minecraft/modpacks/all-the-mods-11",
+            "cf_java_version":"25"
+        })
+    assert create.status_code==200,create.text
+    sid=create.json()["id"]
+    assert create.json()["java_version"]==25
+    portal.activate(sid)
+    assert environment.containers.images[-1]=="itzg/minecraft-server:java25"
+    assert environment.containers.creations[-1]["environment"]["TYPE"]=="AUTO_CURSEFORGE"
+    assert portal.meta_for(sid)["java_version"]==25
+
+
+def test_existing_curseforge_profile_can_fix_legacy_java21_without_deleting_it(environment):
+    with TestClient(portal.app) as http:
+        auth={"Authorization":"Bearer "+portal.TOKEN}
+        create=http.post("/api/servers",headers=auth,data={
+            "name":"ATM11 old profile","ram_gb":"8","players":"TestPlayer",
+            "cf_url":"https://www.curseforge.com/minecraft/modpacks/all-the-mods-11"
+        })
+        assert create.status_code==200
+        sid=create.json()["id"]
+        assert create.json()["java_version"]==21
+        denied=http.patch(f"/api/servers/{sid}/java",json={"java_version":25})
+        assert denied.status_code==401
+        invalid=http.patch(f"/api/servers/{sid}/java",headers=auth,json={"java_version":22})
+        assert invalid.status_code==422
+        fixed=http.patch(f"/api/servers/{sid}/java",headers=auth,json={"java_version":25})
+        assert fixed.status_code==200,fixed.text
+        assert fixed.json()["java_version"]==25
+        assert fixed.json()["status"]=="not-created"
+    assert portal.meta_for(sid)["java_version"]==25
+    portal.activate(sid)
+    assert environment.containers.images[-1]=="itzg/minecraft-server:java25"
+
+
+def test_java_change_is_deferred_when_server_running_and_recreates_at_restart(environment):
+    with TestClient(portal.app) as http:
+        auth={"Authorization":"Bearer "+portal.TOKEN}
+        create=http.post("/api/servers",headers=auth,data={
+            "name":"Existing pack","ram_gb":"8","players":"TestPlayer",
+            "cf_url":"https://www.curseforge.com/minecraft/modpacks/test-pack",
+            "cf_java_version":"21"
+        })
+        sid=create.json()["id"]
+        portal.activate(sid)
+        old=environment.containers.items[sid]
+        assert old.status=="running"
+        saved=http.patch(f"/api/servers/{sid}/java",headers=auth,json={"java_version":25})
+        assert saved.status_code==200,saved.text
+        assert saved.json()["java_version"]==25
+        assert old.status=="running"
+        assert len(environment.containers.creations)==1
+    portal.restart_active(sid)
+    assert environment.containers.items[sid] is not old
+    assert environment.containers.images[-1]=="itzg/minecraft-server:java25"
+
+
+def test_missing_java25_image_pulled_before_stopping_previous_server(environment):
+    old=install_profile(portal.ROOT,145)
+    portal.activate(old)
+    assert environment.containers.items[old].status=="running"
+    with TestClient(portal.app) as http:
+        auth={"Authorization":"Bearer "+portal.TOKEN}
+        created=http.post("/api/servers",headers=auth,data={
+            "name":"ATM11","ram_gb":"8","players":"TestPlayer",
+            "cf_url":"https://www.curseforge.com/minecraft/modpacks/all-the-mods-11",
+            "cf_java_version":"25"
+        })
+        sid=created.json()["id"]
+    environment.images.present.remove("itzg/minecraft-server:java25")
+    portal.activate(sid)
+    assert environment.images.pulls==[("itzg/minecraft-server:java25",[old])]
+    assert environment.containers.items[sid].status=="running"
+
+
+def test_failed_java_image_pull_does_not_stop_current_world(environment):
+    old=install_profile(portal.ROOT,146)
+    portal.activate(old)
+    with TestClient(portal.app) as http:
+        auth={"Authorization":"Bearer "+portal.TOKEN}
+        created=http.post("/api/servers",headers=auth,data={
+            "name":"ATM11","ram_gb":"8","players":"TestPlayer",
+            "cf_url":"https://www.curseforge.com/minecraft/modpacks/all-the-mods-11",
+            "cf_java_version":"25"
+        })
+        sid=created.json()["id"]
+    environment.images.present.remove("itzg/minecraft-server:java25")
+    environment.images.fail_pull=True
+    with pytest.raises(HTTPException) as issue:
+        portal.activate(sid)
+    assert issue.value.status_code==409
+    assert "Cannot download the required Docker image" in issue.value.detail
+    assert environment.containers.items[old].status=="running"
+    assert portal.active_id()==old
+    assert sid not in environment.containers.items
+
+
+def test_java_change_unsupported_on_custom_manifest_and_server_jar(environment):
+    sid=install_custom_mod_profile(environment)
+    plain=install_profile(portal.ROOT,147)
+    with TestClient(portal.app) as http:
+        auth={"Authorization":"Bearer "+portal.TOKEN}
+        for target in [sid,plain]:
+            response=http.patch(f"/api/servers/{target}/java",headers=auth,
+                json={"java_version":25})
+            assert response.status_code==409
+
+
+def test_curseforge_invalid_java_selection_rejected_before_creating_profile(environment):
+    with TestClient(portal.app) as http:
+        bad=http.post("/api/servers",headers={"Authorization":"Bearer "+portal.TOKEN},
+            data={"name":"Invalid Java","ram_gb":"8","players":"TestPlayer",
+                  "cf_url":"https://www.curseforge.com/minecraft/modpacks/all-the-mods-11",
+                  "cf_java_version":"22"})
+        assert bad.status_code==400
+    assert not list(portal.ROOT.glob("*/meta.json"))
+
+
+
+
+def test_offline_whitelist_recovery_while_minecraft_failed_start(environment):
+    sid=install_profile(portal.ROOT,230)
+    meta=portal.meta_for(sid)
+    meta["whitelist"]=["TestPlayer","N0GR1P7697"]
+    portal.write_meta(meta)
+    portal.activate(sid)
+    failing=environment.containers.items[sid]
+    # Docker container could not start Minecraft; RCON never came up.
+    failing.status="exited"
+    failing.console_ready=False
+    whitelist=portal.ROOT/sid/"minecraft"/"whitelist.json"
+    whitelist.write_text(json.dumps([
+        {"uuid":"11111111-1111-4111-8111-111111111111","name":"TestPlayer"},
+        {"uuid":"22222222-2222-4222-8222-222222222222","name":"N0GR1P7697"},
+    ]))
+    with TestClient(portal.app) as http:
+        result=http.post(f"/api/servers/{sid}/players",
+            headers={"Authorization":"Bearer "+portal.TOKEN},
+            json={"action":"whitelist_remove","username":"N0GR1P7697"})
+    assert result.status_code==200,result.text
+    assert result.json()["status"]=="exited"
+    assert result.json()["whitelist"]==["TestPlayer"]
+    assert json.loads(whitelist.read_text())==[
+        {"uuid":"11111111-1111-4111-8111-111111111111","name":"TestPlayer"}]
+    assert portal.meta_for(sid)["whitelist"]==["TestPlayer"]
+    assert not failing.commands
+    assert environment.containers.items[sid] is failing
+    portal.activate(sid)
+    assert environment.containers.items[sid] is not failing
+    assert environment.containers.creations[-1]["environment"]["WHITELIST"]=="TestPlayer"
+    assert environment.containers.items[sid].status=="running"
+
+
+def test_offline_recovery_works_on_never_started_inactive_profile(environment):
+    sid=install_profile(portal.ROOT,231)
+    with TestClient(portal.app) as http:
+        response=http.post(f"/api/servers/{sid}/players",
+            headers={"Authorization":"Bearer "+portal.TOKEN},
+            json={"action":"whitelist_remove","username":"TestPlayer"})
+    assert response.status_code==200,response.text
+    assert response.json()["status"]=="not-created"
+    assert response.json()["whitelist"]==[]
+    assert portal.meta_for(sid)["whitelist"]==[]
+    portal.activate(sid)
+    env=environment.containers.creations[-1]["environment"]
+    assert env["ENABLE_WHITELIST"]=="TRUE"  # Empty whitelist must never become public
+    assert env["ENFORCE_WHITELIST"]=="TRUE"
+    assert env["WHITELIST"]==""
+
+
+def test_offline_recovery_requires_revoking_op_first_and_updates_both_files(environment):
+    sid=install_profile(portal.ROOT,232)
+    meta=portal.meta_for(sid)
+    meta["ops"]=["TestPlayer"]
+    portal.write_meta(meta)
+    path=portal.ROOT/sid/"minecraft"
+    (path/"ops.json").write_text(json.dumps([{"name":"TestPlayer","uuid":"abc","level":4}]))
+    (path/"whitelist.json").write_text(json.dumps([{"name":"TestPlayer","uuid":"abc"}]))
+    with pytest.raises(HTTPException,match="Revoke operator"):
+        player_call(sid,"whitelist_remove","TestPlayer")
+    assert json.loads((path/"whitelist.json").read_text())[0]["name"]=="TestPlayer"
+    assert player_call(sid,"deop","TestPlayer")["ops"]==[]
+    assert json.loads((path/"ops.json").read_text())==[]
+    assert player_call(sid,"whitelist_remove","TestPlayer")["whitelist"]==[]
+    assert json.loads((path/"whitelist.json").read_text())==[]
+    assert portal.meta_for(sid)["ops"]==[]
+    assert portal.meta_for(sid)["whitelist"]==[]
+
+
+def test_malformed_whitelist_file_does_not_get_overwritten(environment):
+    sid=install_profile(portal.ROOT,233)
+    path=portal.ROOT/sid/"minecraft"/"whitelist.json"
+    path.write_text("not-json")
+    with pytest.raises(HTTPException,match="Cannot safely update whitelist.json"):
+        player_call(sid,"whitelist_remove","TestPlayer")
+    assert path.read_text()=="not-json"
+    assert portal.meta_for(sid)["whitelist"]==["TestPlayer"]
+
+
+def test_offline_whitelist_recovery_rejects_symlink(environment,tmp_path):
+    sid=install_profile(portal.ROOT,234)
+    external=tmp_path/"external.json"
+    external.write_text(json.dumps([{"name":"TestPlayer","uuid":"abc"}]))
+    (portal.ROOT/sid/"minecraft"/"whitelist.json").symlink_to(external)
+    with pytest.raises(HTTPException,match="symlinked"):
+        player_call(sid,"whitelist_remove","TestPlayer")
+    assert json.loads(external.read_text())[0]["name"]=="TestPlayer"
+
+
+def test_unready_running_minecraft_must_be_stopped_for_offline_recovery(environment):
+    sid=install_profile(portal.ROOT,235)
+    portal.activate(sid)
+    c=environment.containers.items[sid]
+    c.console_ready=False
+    with pytest.raises(HTTPException,match="Minecraft did not confirm"):
+        player_call(sid,"whitelist_remove","TestPlayer")
+    assert portal.meta_for(sid)["whitelist"]==["TestPlayer"]
+    portal.stop_active(sid)
+    assert player_call(sid,"whitelist_remove","TestPlayer")["whitelist"]==[]
+    assert not any(entry=="TestPlayer" for entry in portal.meta_for(sid)["whitelist"])
+
+
+def test_offline_player_additions_remain_restricted(environment):
+    sid=install_profile(portal.ROOT,236)
+    for action in ("whitelist_add","op"):
+        with pytest.raises(HTTPException):
+            player_call(sid,action,"NewPlayer")
+    assert portal.meta_for(sid)["whitelist"]==["TestPlayer"]
+
+
+def test_runtime_whitelist_change_recreates_container_on_next_start(environment):
+    sid=install_profile(portal.ROOT,237)
+    portal.activate(sid)
+    c=environment.containers.items[sid]
+    assert player_call(sid,"whitelist_add","Friend123")["whitelist"]==["TestPlayer","Friend123"]
+    assert c.status=="running"
+    portal.stop_active(sid)
+    portal.activate(sid)
+    assert environment.containers.items[sid] is not c
+    assert environment.containers.creations[-1]["environment"]["WHITELIST"]=="TestPlayer,Friend123"
