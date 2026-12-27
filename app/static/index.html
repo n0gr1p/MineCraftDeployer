@@ -193,9 +193,10 @@
       if(busy)return;
       setBusy(true);message('Updating '+name+'…');
       try{
-        await request('/servers/'+sid+'/players',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,username:name})});
+        const result=await request('/servers/'+sid+'/players',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,username:name})});
         await refresh(true);
-        message('Updated '+name+'.');
+        message(result.status==='running'?'Updated '+name+'.':
+          'Saved offline player removal for '+name+'. Start the server when ready to apply.');
       }catch(error){message(error.message)}
       finally{setBusy(false);paint()}
     }
@@ -466,11 +467,17 @@
     function playerPanel(s){
       const panel=document.createElement('div');panel.className='player-panel';panel.hidden=openPlayersId!==s.id;
       const intro=document.createElement('p');intro.className='help muted';
-      if(!s.is_active || s.status!=='running'){
-        intro.textContent='Select this server and start Minecraft before editing its whitelist or operators.';
+      const live=s.is_active&&s.status==='running'&&s.player_controls_ready;
+      const offline=['exited','created','not-created'].includes(s.status);
+      if(!live&&!offline&&s.status==='running'&&!s.player_controls_ready&&s.is_active){
+        intro.textContent='Minecraft is running but player management is unavailable. If server startup is blocked by an invalid username, stop this server first, then remove the player from its saved whitelist here.';
         panel.append(intro);return panel;
       }
-      if(!s.player_controls_ready){
+      if(!live&&!offline){
+        intro.textContent='Stop this server before editing its saved player lists, or select it as active to manage players live.';
+        panel.append(intro);return panel;
+      }
+      if(s.is_active&&s.status==='running'&&!s.player_controls_ready){
         intro.textContent='This server was installed before player management was available. Enabling it requires one Minecraft restart and will disconnect current players.';
         panel.append(intro);
         panel.append(actionButton('Enable Players (restart once)','secondary',()=>{
@@ -479,8 +486,11 @@
         }));
         return panel;
       }
-      intro.textContent='Changes take effect immediately when Minecraft is ready. Operator (OP) grants powerful administrator commands; only grant it to someone you trust.';
+      intro.textContent=live?
+        'Changes take effect immediately when Minecraft is ready. Operator (OP) grants powerful administrator commands; only grant it to someone you trust.':
+        'Offline recovery: remove a player from the saved whitelist, or revoke OP first. Changes apply on the next server start; no Minecraft console required.';
       panel.append(intro);
+      if(live){
       const form=document.createElement('form');form.className='row';
       const input=document.createElement('input');
       input.placeholder='Minecraft Java username';input.maxLength=16;
@@ -496,6 +506,7 @@
         doPlayerAction(s.id,'whitelist_add',name);
       };
       panel.append(form);
+      }
       const list=document.createElement('div');
       const allowed=s.whitelist||[],ops=s.ops||[];
       if(!allowed.length){
@@ -506,7 +517,7 @@
         const name=document.createElement('strong');name.textContent=player;row.append(name);
         const operator=ops.some(n=>n.toLowerCase()===player.toLowerCase());
         const tag=document.createElement('span');tag.className='tag'+(operator?'':' off');tag.textContent=operator?'OP':'Player';row.append(tag);
-        row.append(actionButton(operator?'Revoke OP':'Grant OP','secondary',()=>{
+        if(live||operator)row.append(actionButton(operator?'Revoke OP':'Grant OP','secondary',()=>{
           if(operator){
             if(confirm('Revoke operator privileges from '+player+'?'))doPlayerAction(s.id,'deop',player);
           }else if(confirm('Grant FULL Minecraft operator privileges to '+player+'? This includes powerful server-admin commands.')){
