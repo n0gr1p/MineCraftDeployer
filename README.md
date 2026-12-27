@@ -421,7 +421,9 @@ Not all files exist until Minecraft has started and generated them. Do not renam
 
 ## Whitelist and operator management
 
-**Players** appears under each installed server. Player changes are available only on the **selected, running Minecraft server**, once its in-game console is ready.
+**Players** appears under each installed server. Adding players and granting OP require the **selected, running Minecraft server** with working RCON. Removing a whitelisted player or revoking OP also works with the server **stopped**, including profiles that failed to start because the Docker image could not resolve an invalid username through PlayerDB.
+
+**Recovery from an invalid username blocking startup:** Select **Stop** in the portal if the container reports running but Minecraft never reaches ready state. Open the affected profile's **Players** panel and click **Remove** next to the invalid username (or **Revoke OP** first if needed). This updates the saved `whitelist.json`/`ops.json` and profile metadata without using RCON. On the next deliberate **Start** or **Make Active**, the portal detects that the saved whitelist differs from the container's immutable `WHITELIST` environment and recreates **only that profile's game container**, retaining the bind-mounted world. Do not use the host's Docker commands or delete the world. **An empty whitelist remains enforced**; removing the last player does not open the server to the public.
 
 ### First time on an existing profile
 
