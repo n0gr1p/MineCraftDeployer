@@ -1929,3 +1929,126 @@ def test_curseforge_invalid_java_selection_rejected_before_creating_profile(envi
         assert bad.status_code==400
     assert not list(portal.ROOT.glob("*/meta.json"))
 
+
+
+
+def test_offline_whitelist_recovery_while_minecraft_failed_start(environment):
+    sid=install_profile(portal.ROOT,230)
+    meta=portal.meta_for(sid)
+    meta["whitelist"]=["TestPlayer","N0GR1P7697"]
+    portal.write_meta(meta)
+    portal.activate(sid)
+    failing=environment.containers.items[sid]
+    # Docker container could not start Minecraft; RCON never came up.
+    failing.status="exited"
+    failing.console_ready=False
+    whitelist=portal.ROOT/sid/"minecraft"/"whitelist.json"
+    whitelist.write_text(json.dumps([
+        {"uuid":"11111111-1111-4111-8111-111111111111","name":"TestPlayer"},
+        {"uuid":"22222222-2222-4222-8222-222222222222","name":"N0GR1P7697"},
+    ]))
+    with TestClient(portal.app) as http:
+        result=http.post(f"/api/servers/{sid}/players",
+            headers={"Authorization":"Bearer "+portal.TOKEN},
+            json={"action":"whitelist_remove","username":"N0GR1P7697"})
+    assert result.status_code==200,result.text
+    assert result.json()["status"]=="exited"
+    assert result.json()["whitelist"]==["TestPlayer"]
+    assert json.loads(whitelist.read_text())==[
+        {"uuid":"11111111-1111-4111-8111-111111111111","name":"TestPlayer"}]
+    assert portal.meta_for(sid)["whitelist"]==["TestPlayer"]
+    assert not failing.commands
+    assert environment.containers.items[sid] is failing
+    portal.activate(sid)
+    assert environment.containers.items[sid] is not failing
+    assert environment.containers.creations[-1]["environment"]["WHITELIST"]=="TestPlayer"
+    assert environment.containers.items[sid].status=="running"
+
+
+def test_offline_recovery_works_on_never_started_inactive_profile(environment):
+    sid=install_profile(portal.ROOT,231)
+    with TestClient(portal.app) as http:
+        response=http.post(f"/api/servers/{sid}/players",
+            headers={"Authorization":"Bearer "+portal.TOKEN},
+            json={"action":"whitelist_remove","username":"TestPlayer"})
+    assert response.status_code==200,response.text
+    assert response.json()["status"]=="not-created"
+    assert response.json()["whitelist"]==[]
+    assert portal.meta_for(sid)["whitelist"]==[]
+    portal.activate(sid)
+    env=environment.containers.creations[-1]["environment"]
+    assert env["ENABLE_WHITELIST"]=="TRUE"  # Empty whitelist must never become public
+    assert env["ENFORCE_WHITELIST"]=="TRUE"
+    assert env["WHITELIST"]==""
+
+
+def test_offline_recovery_requires_revoking_op_first_and_updates_both_files(environment):
+    sid=install_profile(portal.ROOT,232)
+    meta=portal.meta_for(sid)
+    meta["ops"]=["TestPlayer"]
+    portal.write_meta(meta)
+    path=portal.ROOT/sid/"minecraft"
+    (path/"ops.json").write_text(json.dumps([{"name":"TestPlayer","uuid":"abc","level":4}]))
+    (path/"whitelist.json").write_text(json.dumps([{"name":"TestPlayer","uuid":"abc"}]))
+    with pytest.raises(HTTPException,match="Revoke operator"):
+        player_call(sid,"whitelist_remove","TestPlayer")
+    assert json.loads((path/"whitelist.json").read_text())[0]["name"]=="TestPlayer"
+    assert player_call(sid,"deop","TestPlayer")["ops"]==[]
+    assert json.loads((path/"ops.json").read_text())==[]
+    assert player_call(sid,"whitelist_remove","TestPlayer")["whitelist"]==[]
+    assert json.loads((path/"whitelist.json").read_text())==[]
+    assert portal.meta_for(sid)["ops"]==[]
+    assert portal.meta_for(sid)["whitelist"]==[]
+
+
+def test_malformed_whitelist_file_does_not_get_overwritten(environment):
+    sid=install_profile(portal.ROOT,233)
+    path=portal.ROOT/sid/"minecraft"/"whitelist.json"
+    path.write_text("not-json")
+    with pytest.raises(HTTPException,match="Cannot safely update whitelist.json"):
+        player_call(sid,"whitelist_remove","TestPlayer")
+    assert path.read_text()=="not-json"
+    assert portal.meta_for(sid)["whitelist"]==["TestPlayer"]
+
+
+def test_offline_whitelist_recovery_rejects_symlink(environment,tmp_path):
+    sid=install_profile(portal.ROOT,234)
+    external=tmp_path/"external.json"
+    external.write_text(json.dumps([{"name":"TestPlayer","uuid":"abc"}]))
+    (portal.ROOT/sid/"minecraft"/"whitelist.json").symlink_to(external)
+    with pytest.raises(HTTPException,match="symlinked"):
+        player_call(sid,"whitelist_remove","TestPlayer")
+    assert json.loads(external.read_text())[0]["name"]=="TestPlayer"
+
+
+def test_unready_running_minecraft_must_be_stopped_for_offline_recovery(environment):
+    sid=install_profile(portal.ROOT,235)
+    portal.activate(sid)
+    c=environment.containers.items[sid]
+    c.console_ready=False
+    with pytest.raises(HTTPException,match="Minecraft did not confirm"):
+        player_call(sid,"whitelist_remove","TestPlayer")
+    assert portal.meta_for(sid)["whitelist"]==["TestPlayer"]
+    portal.stop_active(sid)
+    assert player_call(sid,"whitelist_remove","TestPlayer")["whitelist"]==[]
+    assert not any(entry=="TestPlayer" for entry in portal.meta_for(sid)["whitelist"])
+
+
+def test_offline_player_additions_remain_restricted(environment):
+    sid=install_profile(portal.ROOT,236)
+    for action in ("whitelist_add","op"):
+        with pytest.raises(HTTPException):
+            player_call(sid,action,"NewPlayer")
+    assert portal.meta_for(sid)["whitelist"]==["TestPlayer"]
+
+
+def test_runtime_whitelist_change_recreates_container_on_next_start(environment):
+    sid=install_profile(portal.ROOT,237)
+    portal.activate(sid)
+    c=environment.containers.items[sid]
+    assert player_call(sid,"whitelist_add","Friend123")["whitelist"]==["TestPlayer","Friend123"]
+    assert c.status=="running"
+    portal.stop_active(sid)
+    portal.activate(sid)
+    assert environment.containers.items[sid] is not c
+    assert environment.containers.creations[-1]["environment"]["WHITELIST"]=="TestPlayer,Friend123"

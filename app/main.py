@@ -327,11 +327,19 @@ def get_or_create_container(meta):
             (minecraft_env(c).get("MCD_MOD_REVISION") not in
                 (mod_compat.runtime_signature(meta), None if not mod_compat.runtime_changes(meta) else "")))
         source_mismatch=pack_source_pending(c,meta)
+        # Live RCON edits and offline recovery both change the persisted player
+        # lists. Docker env is immutable, so recreate on the next deliberate
+        # start whenever its initial whitelist no longer matches the files.
+        saved_allowed,_=player_lists(meta)
+        env=minecraft_env(c)
+        whitelist_mismatch=(env.get("WHITELIST","")!=",".join(saved_allowed)
+                            or env.get("ENABLE_WHITELIST","").upper()!="TRUE"
+                            or env.get("ENFORCE_WHITELIST","").upper()!="TRUE")
         container_image=c.attrs.get("Config",{}).get("Image")
         java_mismatch=bool(container_image and container_image!=f"itzg/minecraft-server:java{meta.get('java_version',21)}")
         if (ports!={str(GAME_PORT)} or incompatible_security or not player_controls_ready(c)
                 or ram_mismatch or settings_pending(c,meta) or mod_mismatch
-                or source_mismatch or java_mismatch):
+                or source_mismatch or java_mismatch or whitelist_mismatch):
             # Recreate on changed port, incompatible options, or changed RAM/heap.
             # /data is a bind mount. Removing the game container does not delete game files.
             c.update(restart_policy={"Name":"no"})
@@ -346,16 +354,11 @@ def get_or_create_container(meta):
     env={"EULA":"TRUE","MEMORY":f'{meta["ram_gb"]}G',"ONLINE_MODE":"TRUE",
          "ENABLE_RCON":"TRUE","RCON_PASSWORD":secrets.token_urlsafe(32),
          "EXISTING_WHITELIST_FILE":"SKIP","EXISTING_OPS_FILE":"SKIP"}
-    allowed=meta.get("whitelist",[])
-    if allowed:
-        # A public game port must only admit the names entered at installation.
-        env.update({"ENABLE_WHITELIST":"TRUE","ENFORCE_WHITELIST":"TRUE",
-                    "WHITELIST":",".join(allowed)})
-    else:
-        # Backward compatibility for profiles created before player entry existed.
-        # Unrestricted game joining is clearly indicated in the dashboard.
-        env["ENABLE_WHITELIST"]="FALSE"
-    ops=meta.get("ops",[])
+    allowed,ops=player_lists(meta)
+    # Keep whitelist enforcement enabled even when the last user is removed.
+    # An empty allowlist must not turn a previously private server public.
+    env.update({"ENABLE_WHITELIST":"TRUE","ENFORCE_WHITELIST":"TRUE",
+                "WHITELIST":",".join(allowed)})
     if ops: env["OPS"]=",".join(ops)
     if meta["mode"]=="ftb":
         # FTBA fetches official FTB installers and installs the mod loader;
@@ -1074,6 +1077,44 @@ _SUCCESS={
     "deop":("made ","no longer a server operator"),
 }
 
+
+def remove_stopped_player(meta,action,name,current):
+    """Recover a stopped profile without RCON; never edit a running world.
+
+    Modify the actual JSON allowlist in addition to metadata, otherwise the
+    old file can remain authoritative and the invalid player reappears.
+    """
+    destination="ops" if action=="deop" else "whitelist"
+    filename="ops.json" if action=="deop" else "whitelist.json"
+    path=path_for(meta["id"])/"minecraft"/filename
+    if path.is_symlink():
+        raise HTTPException(409,"Refusing to edit a symlinked Minecraft player file")
+    if path.exists():
+        try:
+            raw=json.loads(path.read_text())
+        except (OSError,ValueError) as exc:
+            raise HTTPException(409,"Cannot safely update "+filename+": "+str(exc)) from exc
+        if not isinstance(raw,list) or any(not isinstance(item,dict) for item in raw):
+            raise HTTPException(409,"Cannot safely update "+filename+": unexpected JSON format")
+        new_entries=[item for item in raw if not
+                     (isinstance(item.get("name"),str) and item["name"].casefold()==name.casefold())]
+        staged=path.with_name("."+uuid.uuid4().hex+".tmp")
+        try:
+            staged.write_text(json.dumps(new_entries))
+            staged.replace(path)
+        except OSError as exc:
+            raise HTTPException(409,"Failed to save "+filename+": "+str(exc)) from exc
+        finally:
+            staged.unlink(missing_ok=True)
+    meta[destination]=[item for item in current if item.casefold()!=name.casefold()]
+    try:
+        write_meta(meta)
+    except OSError as exc:
+        raise HTTPException(409,
+            "Minecraft player file was updated, but portal metadata could not be saved. "
+            "Inspect the player list before restarting.") from exc
+
+
 @app.post("/api/servers/{sid}/players")
 def manage_player(sid:str,command:PlayerCommand,authorization:str|None=Header(None)):
     auth(authorization)
@@ -1082,16 +1123,18 @@ def manage_player(sid:str,command:PlayerCommand,authorization:str|None=Header(No
         raise HTTPException(400,"Enter a valid Minecraft Java username (3-16 letters, numbers, underscores)")
     with deployment_lock():
         meta=meta_for(sid)
-        if active_id()!=sid:
-            raise HTTPException(409,"Select this server as active before changing players")
         c=container_for(sid)
-        if not c:
-            raise HTTPException(409,"Start the selected server before changing players")
-        c.reload()
-        if c.status!="running":
-            raise HTTPException(409,"Minecraft is not running; start the server before changing players")
-        if not player_controls_ready(c):
-            raise HTTPException(409,"Enable Players first; this requires a one-time server restart")
+        if c: c.reload()
+        # For a failed bootstrap or missing container, allow *removal* offline.
+        # Never create new entries or modify world files while Minecraft runs.
+        stopped=not c or c.status in ("exited","created")
+        if not stopped:
+            if active_id()!=sid:
+                raise HTTPException(409,"Select this server as active before changing players")
+            if c.status!="running":
+                raise HTTPException(409,"Stop the Minecraft container before offline player recovery")
+            if not player_controls_ready(c):
+                raise HTTPException(409,"Enable Players first; this requires a one-time server restart")
 
         allowed,ops=player_lists(meta)
         action=command.action
@@ -1104,6 +1147,11 @@ def manage_player(sid:str,command:PlayerCommand,authorization:str|None=Header(No
         present=name.casefold() in {n.casefold() for n in current}
         add=action in ("op","whitelist_add")
         if present==add:
+            return state(meta)
+        if stopped:
+            if add:
+                raise HTTPException(409,"Start Minecraft before adding players or granting OP")
+            remove_stopped_player(meta,action,name,current)
             return state(meta)
 
         args={
